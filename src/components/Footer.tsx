@@ -103,7 +103,6 @@ export default function Footer() {
           <Link to={LEGAL_DOCUMENTS.cgu.path} aria-label={`CGU — ${LEGAL_DOCUMENTS.cgu.title}`} className={LEGAL_LINK_CLASS}>CGU</Link>
           <Link to={LEGAL_DOCUMENTS.cgv.path} aria-label={`CGV — ${LEGAL_DOCUMENTS.cgv.title}`} className={LEGAL_LINK_CLASS}>CGV</Link>
           <Link to={LEGAL_DOCUMENTS["mentions-legales"].path} className={LEGAL_LINK_CLASS}>Mentions légales</Link>
-          <Link to="/retractation" className={LEGAL_LINK_CLASS}>Rétractation / Retour</Link>
         </nav>
       </div>
     </footer>
