@@ -208,6 +208,12 @@ export default function AdminOrders() {
                                 <span>€{parseFloat(item.totalPrice as string).toFixed(2)}</span>
                               </div>
                             )) || <p className="text-[0.75rem] text-[#999999]">Non disponible</p>}
+                            {Number(orderDetail.discount) > 0 && (
+                              <div className="flex justify-between py-1 text-[0.75rem]">
+                                <span>Remise</span>
+                                <span>−€{Number(orderDetail.discount).toFixed(2)}</span>
+                              </div>
+                            )}
                             <div className="border-t border-[#e0e0e0] mt-2 pt-2 flex justify-between text-[0.75rem] font-medium">
                               <span>Total</span>
                               <span>€{parseFloat(orderDetail.total as string).toFixed(2)}</span>

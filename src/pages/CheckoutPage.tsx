@@ -12,18 +12,21 @@ import type { ShippingMethodOption } from "@/components/ShippingMethodSelector";
 import ServicePointPicker from "@/components/ServicePointPicker";
 import type { SelectedServicePoint } from "@/components/ServicePointPicker";
 import { canSubmitStripePayment, isStripePaymentElementNotReady, paymentErrorMessage } from "@/lib/stripe-payment";
+import type { inferRouterOutputs } from "@trpc/server";
+import type { AppRouter } from "../../api/router";
 
-function PaymentSuccess({ orderNumber, carrierName, servicePoint }: {
+function PaymentSuccess({ orderNumber, carrierName, servicePoint, free = false }: {
   orderNumber: string;
   carrierName: string | null;
   servicePoint: string | null;
+  free?: boolean;
 }) {
   return (
     <div className="text-center py-12">
       <div className="w-16 h-16 bg-green-100 rounded-full flex items-center justify-center mx-auto mb-6">
         <Check size={32} className="text-green-600" />
       </div>
-      <h2 className="text-2xl font-light text-[#222222] mb-2">Paiement reussi !</h2>
+      <h2 className="text-2xl font-light text-[#222222] mb-2">{free ? "Commande confirmée !" : "Paiement reussi !"}</h2>
       <p className="text-[0.9375rem] text-[#666666] mb-1">Commande {orderNumber}</p>
       {carrierName && (
         <p className="text-[0.8125rem] text-[#666666]">Livraison : {carrierName}</p>
@@ -117,10 +120,24 @@ function PaymentReturn({ paymentIntentId, redirectStatus }: { paymentIntentId: s
   );
 }
 
-function CheckoutForm({ clientSecret, orderId, confirmToken, orderNumber, total, carrierName, servicePoint, onProcessingChange }: {
-  clientSecret: string;
+function CheckoutTerms({ checked, onChange }: { checked?: boolean; onChange?: (checked: boolean) => void }) {
+  return (
+    <label className="flex cursor-pointer items-start gap-3 text-[0.8125rem] leading-relaxed text-[#555555]">
+      <input type="checkbox" required checked={checked} onChange={onChange ? (event) => onChange(event.target.checked) : undefined}
+        className="mt-1 shrink-0 accent-[#222222]" />
+      <span>
+        J’ai lu et j’accepte les{" "}
+        <Link to="/cgv" target="_blank" rel="noopener noreferrer" className="text-[#222222] underline underline-offset-4">
+          conditions générales de vente
+        </Link>
+        , notamment les informations sur le droit de rétractation.
+      </span>
+    </label>
+  );
+}
+
+function CheckoutForm({ orderId, orderNumber, total, carrierName, servicePoint, onProcessingChange }: {
   orderId: number;
-  confirmToken: string;
   orderNumber: string;
   total: number;
   carrierName: string | null;
@@ -187,13 +204,6 @@ function CheckoutForm({ clientSecret, orderId, confirmToken, orderNumber, total,
     setMessage("");
 
     try {
-      if (clientSecret === "pi_demo_secret") {
-        // Cette branche ne s'affiche pas en production si Stripe est indisponible.
-        const result = await confirmPayment.mutateAsync({ orderId, confirmToken });
-        if (!result.order) throw new Error("La commande n'a pas pu etre confirmee.");
-        return;
-      }
-
       // Valide les champs Stripe (wallets inclus) avant de confirmer le paiement.
       const { error: submitError } = await elements.submit();
       if (submitError) {
@@ -301,19 +311,7 @@ function CheckoutForm({ clientSecret, orderId, confirmToken, orderNumber, total,
         )}
       </div>
 
-      <label className="flex cursor-pointer items-start gap-3 text-[0.8125rem] leading-relaxed text-[#555555]">
-        <input type="checkbox" required checked={acceptedCgv}
-          onChange={(event) => setAcceptedCgv(event.target.checked)}
-          className="mt-1 shrink-0 accent-[#222222]" />
-        <span>
-          J'ai lu et j'accepte les{" "}
-          <Link to="/cgv" target="_blank" rel="noopener noreferrer"
-            className="text-[#222222] underline underline-offset-4">
-            conditions generales de vente
-          </Link>
-          , notamment les informations sur le droit de retractation.
-        </span>
-      </label>
+      <CheckoutTerms checked={acceptedCgv} onChange={setAcceptedCgv} />
 
       {message && (
         <p role="alert" className="border border-red-200 bg-red-50 px-4 py-3 text-[0.8125rem] text-red-700">
@@ -364,8 +362,23 @@ const checkoutSteps: Array<{ key: CheckoutStep; label: string }> = [
 const inputClass = "w-full rounded-none border border-[#dddddd] bg-white px-3.5 py-3 text-[0.875rem] text-[#222222] outline-none transition-colors focus:border-[#222222]";
 const fieldLabelClass = "mb-1.5 block text-[0.75rem] font-medium text-[#555555]";
 const euro = (value: number) => value.toLocaleString("fr-FR", { style: "currency", currency: "EUR" });
+const previousAttemptKey = "dnmode_checkout_attempt";
+type PaymentData = inferRouterOutputs<AppRouter>["stripe"]["createPaymentIntent"];
+type PreviousAttempt = Pick<PaymentData, "orderId" | "confirmToken">;
+
+function readPreviousAttempt(): PreviousAttempt | undefined {
+  try {
+    const attempt = JSON.parse(sessionStorage.getItem(previousAttemptKey) ?? "null");
+    if (typeof attempt?.orderId === "number" && typeof attempt.confirmToken === "string") {
+      return { orderId: attempt.orderId, confirmToken: attempt.confirmToken };
+    }
+  } catch {
+    // Le checkout reste accessible si le stockage du navigateur est indisponible.
+  }
+}
 
 function CheckoutFlow() {
+  const utils = trpc.useUtils();
   const { data: cart, isLoading: cartLoading } = trpc.cart.get.useQuery();
   const { data: stripeConfig } = trpc.stripe.getConfig.useQuery();
   // Conserver le recapitulatif apres la confirmation, meme une fois le panier vide.
@@ -383,13 +396,14 @@ function CheckoutFlow() {
   const [shippingMethod, setShippingMethod] = useState<ShippingMethodOption | null>(null);
   const [servicePoint, setServicePoint] = useState<SelectedServicePoint | null>(null);
   const [formError, setFormError] = useState("");
-  const [paymentData, setPaymentData] = useState<{
-    clientSecret: string;
-    orderId: number;
-    confirmToken: string;
-    orderNumber: string;
-    total: number;
-  } | null>(null);
+  const [paymentData, setPaymentData] = useState<PaymentData | null>(null);
+  const previousAttempt = useRef<PreviousAttempt | undefined>(undefined);
+  const clearCart = trpc.cart.clear.useMutation({ onSuccess: () => utils.cart.get.invalidate() });
+  const confirmFreeOrder = trpc.stripe.confirmPayment.useMutation({
+    onSuccess: ({ order }) => {
+      if (order) clearCart.mutate();
+    },
+  });
 
   const displayCart = cart?.items?.length ? cart : paymentSnapshot;
   const cartItems = displayCart?.items ?? [];
@@ -416,6 +430,15 @@ function CheckoutFlow() {
 
   const createPayment = trpc.stripe.createPaymentIntent.useMutation({
     onSuccess: (data) => {
+      if (data.discount > 0) {
+        const attempt = { orderId: data.orderId, confirmToken: data.confirmToken };
+        previousAttempt.current = attempt;
+        try {
+          sessionStorage.setItem(previousAttemptKey, JSON.stringify(attempt));
+        } catch {
+          // La tentative reste disponible en mémoire tant que la page est ouverte.
+        }
+      }
       setPaymentSnapshot(cart ?? null);
       setPaymentData(data);
       setStep("payment");
@@ -442,6 +465,11 @@ function CheckoutFlow() {
 
   const activeIndex = checkoutSteps.findIndex((item) => item.key === step);
   const needsServicePoint = Boolean(shippingMethod?.requiresServicePoint);
+  const firstOrderDiscountPercent = stripeConfig?.firstOrderDiscountPercent ?? 0;
+  const finalPricing = step === "payment" ? paymentData : null;
+  const summaryShipping = finalPricing?.shippingCost ?? shippingCost;
+  const freeOrder = finalPricing?.clientSecret === null;
+  const confirmedFreeOrder = confirmFreeOrder.data?.order;
 
   const updateAddress = (update: () => void) => {
     update();
@@ -451,7 +479,8 @@ function CheckoutFlow() {
   };
 
   const goBack = (target: CheckoutStep) => {
-    if (confirmingPayment || checkoutSteps.findIndex((item) => item.key === target) >= activeIndex) return;
+    if (confirmingPayment || createPayment.isPending || confirmFreeOrder.isPending || confirmedFreeOrder ||
+        checkoutSteps.findIndex((item) => item.key === target) >= activeIndex) return;
     setPaymentData(null);
     setPaymentSnapshot(null);
     setFormError("");
@@ -484,8 +513,8 @@ function CheckoutFlow() {
       return;
     }
     createPayment.mutate({
-      amount: Math.round(total * 100),
       email: email.trim(),
+      previousAttempt: previousAttempt.current ?? readPreviousAttempt(),
       items: cart.items.map((item) => ({
         productId: item.productId,
         quantity: item.quantity,
@@ -543,7 +572,8 @@ function CheckoutFlow() {
               <div key={item.key} className="contents">
                 {index > 0 && <span aria-hidden="true" className={"mx-2 sm:mx-4 h-px flex-1 " + (completed ? "bg-[#222222]" : "bg-[#dddddd]")} />}
                 <button type="button" onClick={() => goBack(item.key)}
-                  disabled={!completed || confirmingPayment} aria-current={current ? "step" : undefined}
+                  disabled={!completed || confirmingPayment || createPayment.isPending || confirmFreeOrder.isPending || !!confirmedFreeOrder}
+                  aria-current={current ? "step" : undefined}
                   className={"flex min-w-0 items-center gap-1.5 sm:gap-2 text-left " +
                     (current || completed ? "text-[#222222]" : "text-[#a3a3a3]") +
                     (completed ? " cursor-pointer" : " cursor-default")}>
@@ -572,7 +602,13 @@ function CheckoutFlow() {
                   <label htmlFor="checkout-email" className={fieldLabelClass}>Adresse e-mail *</label>
                   <input id="checkout-email" type="email" autoComplete="email" required value={email}
                     onChange={(event) => setEmail(event.target.value)}
-                    placeholder="exemple@email.com" className={inputClass} />
+                    placeholder="exemple@email.com" className={inputClass}
+                    aria-describedby={firstOrderDiscountPercent > 0 ? "checkout-first-order-offer" : undefined} />
+                  {firstOrderDiscountPercent > 0 && (
+                    <p id="checkout-first-order-offer" className="mt-1.5 text-[0.75rem] text-[#666666]">
+                      −{firstOrderDiscountPercent} % sur les articles de votre première commande. La remise apparaît à l’étape de paiement.
+                    </p>
+                  )}
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
@@ -703,15 +739,43 @@ function CheckoutFlow() {
                       {servicePoint && <p className="text-[0.75rem] text-[#666666] mt-1">{servicePoint.name} · {servicePoint.address}</p>}
                       {!servicePoint && <p className="text-[0.75rem] text-[#666666] mt-1">{address}, {postalCode} {city}</p>}
                     </div>
-                    <button type="button" onClick={() => goBack("delivery")} disabled={confirmingPayment}
+                    <button type="button" onClick={() => goBack("delivery")} disabled={confirmingPayment || confirmFreeOrder.isPending || !!confirmedFreeOrder}
                       className="text-[0.75rem] underline underline-offset-4 shrink-0 disabled:opacity-40">Modifier</button>
                   </div>
                 </div>
                 <div className="bg-white border border-[#e4e4e4] p-5 sm:p-7">
                   <p className="text-[0.6875rem] uppercase tracking-[1px] text-[#888888]">Etape 3 sur 3</p>
-                  <h2 className="text-xl font-light mt-1 mb-2">Paiement securise</h2>
-                  <p className="text-[0.8125rem] text-[#777777] mb-5">Verifiez votre commande puis choisissez votre moyen de paiement.</p>
-                  {paymentData.clientSecret === "pi_demo_secret" ||
+                  <h2 className="text-xl font-light mt-1 mb-2">{freeOrder ? "Confirmer la commande" : "Paiement sécurisé"}</h2>
+                  <p className="text-[0.8125rem] text-[#777777] mb-5">
+                    {freeOrder ? "Votre total est de 0,00 €. Aucun paiement n’est nécessaire." : "Vérifiez votre commande puis choisissez votre moyen de paiement."}
+                  </p>
+                  {paymentData.discount > 0 && (
+                    <p className="mb-5 text-[0.8125rem] lg:hidden">
+                      Remise première commande (−{paymentData.discountPercent} %) : −{euro(paymentData.discount)}
+                    </p>
+                  )}
+                  {confirmedFreeOrder ? (
+                    <PaymentSuccess
+                      free
+                      orderNumber={confirmedFreeOrder.orderNumber}
+                      carrierName={confirmedFreeOrder.shippingMethodName}
+                      servicePoint={confirmedFreeOrder.servicePointName}
+                    />
+                  ) : freeOrder ? (
+                    <form className="space-y-4" onSubmit={(event) => {
+                      event.preventDefault();
+                      if (!confirmFreeOrder.isPending) {
+                        confirmFreeOrder.mutate({ orderId: paymentData.orderId, confirmToken: paymentData.confirmToken });
+                      }
+                    }}>
+                      <CheckoutTerms />
+                      {confirmFreeOrder.error && <p role="alert" className="text-sm text-red-700">{confirmFreeOrder.error.message}</p>}
+                      <button type="submit" disabled={confirmFreeOrder.isPending}
+                        className="w-full bg-[#222222] px-4 py-3.5 text-[0.8125rem] text-white hover:bg-[#333333] disabled:opacity-50">
+                        {confirmFreeOrder.isPending ? "Confirmation…" : "Confirmer ma commande"}
+                      </button>
+                    </form>
+                  ) : paymentData.clientSecret === "pi_demo_secret" ||
                   !stripeConfig?.publishableKey || stripeConfig.publishableKey === "pk_test_dummy" ? (
                     <p role="alert" className="border border-amber-200 bg-amber-50 p-4 text-[0.8125rem] text-[#66502d]">
                       Le paiement en ligne est temporairement indisponible. Votre commande n'est pas confirmee,
@@ -720,9 +784,7 @@ function CheckoutFlow() {
                   ) : stripeElementsOptions ? (
                     <Elements key={paymentData.clientSecret} stripe={stripePromise} options={stripeElementsOptions}>
                       <CheckoutForm
-                        clientSecret={paymentData.clientSecret}
                         orderId={paymentData.orderId}
-                        confirmToken={paymentData.confirmToken}
                         onProcessingChange={setConfirmingPayment}
                         orderNumber={paymentData.orderNumber}
                         total={paymentData.total}
@@ -761,12 +823,18 @@ function CheckoutFlow() {
             <div className="border-t border-[#ededed] pt-4 space-y-3">
               <div className="flex justify-between gap-3 text-[0.8125rem]">
                 <span className="text-[#666666]">Sous-total</span>
-                <span>{euro(cartTotal)}</span>
+                <span>{euro(finalPricing?.subtotal ?? cartTotal)}</span>
               </div>
+              {finalPricing && finalPricing.discount > 0 && (
+                <div className="flex justify-between gap-3 text-[0.8125rem]">
+                  <span>Remise première commande (−{finalPricing.discountPercent} %)</span>
+                  <span className="shrink-0">−{euro(finalPricing.discount)}</span>
+                </div>
+              )}
               <div className="flex justify-between gap-3 text-[0.8125rem]">
                 <span className="text-[#666666]">Livraison</span>
                 <span className="text-right">
-                  {shippingCost === null ? "A choisir" : quote?.free ? "Offerte" : euro(shippingCost)}
+                  {summaryShipping === null ? "À choisir" : summaryShipping === 0 ? "Offerte" : euro(summaryShipping)}
                 </span>
               </div>
               {shippingMethod && <p className="text-[0.75rem] text-[#888888]">{shippingMethod.name}</p>}
@@ -778,7 +846,7 @@ function CheckoutFlow() {
               )}
               <div className="flex justify-between gap-3 border-t border-[#ededed] pt-4 text-base font-medium">
                 <span>Total</span>
-                <span>{shippingCost === null ? "A calculer" : euro(step === "payment" && paymentData ? paymentData.total : total)}</span>
+                <span>{summaryShipping === null ? "À calculer" : euro(finalPricing?.total ?? total)}</span>
               </div>
               <p className="flex items-center gap-2 text-[0.6875rem] text-[#888888] pt-2">
                 <PackageCheck size={15} /> Livraison en France metropolitaine

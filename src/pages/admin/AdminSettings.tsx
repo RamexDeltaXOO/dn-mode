@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { trpc } from "@/providers/trpc";
 import { Save, Check, CreditCard, Mail, Globe, Truck, Copy, Image, LayoutTemplate, Type } from "lucide-react";
-import { HomeImageDefaults, HomeTextDefaults, Paths, Shipping } from "@contracts/constants";
+import { ConfigKeys, DEFAULT_FIRST_ORDER_DISCOUNT_PERCENT, HomeImageDefaults, HomeTextDefaults, Paths, Shipping, parseFirstOrderDiscountPercent } from "@contracts/constants";
 import SingleImageUploader from "@/components/admin/SingleImageUploader";
 import LegalDocumentsEditor from "@/components/admin/LegalDocumentsEditor";
 import { LEGAL_DOCUMENTS } from "@contracts/legal";
@@ -12,24 +12,37 @@ type FieldProps = {
   onChange: (v: string) => void;
   type?: string;
   placeholder?: string;
+  min?: number;
+  max?: number;
+  hint?: string;
+  error?: string;
 };
 
 /**
  * Field et SectionHeader sont declares au niveau module : les redefinir dans
  * le corps du composant remonterait les inputs a chaque frappe (perte de focus).
  */
-function Field({ label, value, onChange, type = "text", placeholder }: FieldProps) {
+function Field({ label, value, onChange, type = "text", placeholder, min, max, hint, error }: FieldProps) {
+  const id = useId();
   return (
     <div className="flex min-w-0 items-start gap-4">
       <div className="min-w-0 flex-1">
-        <label className="text-[0.6875rem] uppercase tracking-[1px] text-[#999999] block mb-1.5">{label}</label>
+        <label htmlFor={id} className="text-[0.6875rem] uppercase tracking-[1px] text-[#999999] block mb-1.5">{label}</label>
         <input
+          id={id}
           type={type}
+          min={min}
+          max={max}
           value={value}
           onChange={(e) => onChange(e.target.value)}
           placeholder={placeholder}
+          aria-invalid={error ? true : undefined}
+          aria-describedby={hint || error ? `${id}-hint` : undefined}
           className="w-full border border-[#e0e0e0] px-3 py-2 text-[0.875rem] outline-none focus:border-[#222222]"
         />
+        {(hint || error) && (
+          <p id={`${id}-hint`} className={`mt-1.5 text-[0.75rem] ${error ? "text-red-700" : "text-[#666666]"}`}>{error || hint}</p>
+        )}
       </div>
     </div>
   );
@@ -105,6 +118,7 @@ const EMPTY_FORM = {
   contact_email: "",
   shipping_threshold: String(Shipping.freeThreshold),
   shipping_cost: "5.90",
+  [ConfigKeys.firstOrderDiscountPercent]: String(DEFAULT_FIRST_ORDER_DISCOUNT_PERCENT),
   currency: "EUR",
   instagram_url: "",
   // Page d'accueil (vide = image par defaut)
@@ -190,6 +204,7 @@ function SettingsForm({ configs }: { configs: ConfigRow[] }) {
       utils.config.homeImages.invalidate();
       utils.config.siteContent.invalidate();
       utils.config.legalDocument.invalidate();
+      utils.stripe.getConfig.invalidate();
     },
   });
   const [saved, setSaved] = useState<string | null>(null);
@@ -210,6 +225,10 @@ function SettingsForm({ configs }: { configs: ConfigRow[] }) {
   });
 
   const [form, setForm] = useState(() => initialForm(configs));
+  const [savingAll, setSavingAll] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const discountKey = ConfigKeys.firstOrderDiscountPercent;
+  const discountInvalid = parseFirstOrderDiscountPercent(form[discountKey]) === undefined;
 
   const handleSave = (key: string, value: string) => {
     setConfig.mutate({ key, value }, {
@@ -231,12 +250,26 @@ function SettingsForm({ configs }: { configs: ConfigRow[] }) {
     setTimeout(() => setSaved(null), 1500);
   };
 
-  const handleSaveAll = () => {
-    Object.entries(form).forEach(([key, value]) => {
-      setConfig.mutate({ key, value });
-    });
-    setSaved("all");
-    setTimeout(() => setSaved(null), 1500);
+  const handleSaveAll = async () => {
+    if (discountInvalid) {
+      setSaveError("Vérifiez le taux de remise de première commande.");
+      return;
+    }
+    setSaveError("");
+    setSavingAll(true);
+    try {
+      const results = await Promise.allSettled(
+        Object.entries(form).map(([key, value]) => setConfig.mutateAsync({ key, value })),
+      );
+      if (results.some((result) => result.status === "rejected")) {
+        setSaveError("Certains réglages n’ont pas pu être enregistrés. Réessayez.");
+      } else {
+        setSaved("all");
+        setTimeout(() => setSaved(null), 1500);
+      }
+    } finally {
+      setSavingAll(false);
+    }
   };
 
   const redirectUri =
@@ -248,13 +281,14 @@ function SettingsForm({ configs }: { configs: ConfigRow[] }) {
         <h1 className="text-2xl font-light text-[#222222]">Parametres</h1>
         <button
           onClick={handleSaveAll}
-          disabled={setConfig.isPending}
+          disabled={savingAll || setConfig.isPending}
           className="flex items-center gap-2 bg-[#222222] text-white px-4 py-2 text-[0.75rem] uppercase tracking-[1.5px] hover:bg-[#333333] disabled:opacity-50"
         >
           {saved === "all" ? <Check size={14} /> : <Save size={14} />}
-          {saved === "all" ? "Enregistre !" : "Tout enregistrer"}
+          {savingAll ? "Enregistrement…" : saved === "all" ? "Enregistre !" : "Tout enregistrer"}
         </button>
       </div>
+      {saveError && <p role="alert" className="mb-4 text-sm text-red-700">{saveError}</p>}
 
       <div className="space-y-8">
           {/* Site Settings */}
@@ -279,6 +313,32 @@ function SettingsForm({ configs }: { configs: ConfigRow[] }) {
               <p className="text-[0.6875rem] text-[#999999]">
                 Livraison offerte a partir de {form.shipping_threshold || Shipping.freeThreshold}€ en {Shipping.zone}.
               </p>
+              <div className="border-t border-[#f0f0f0] pt-4">
+                <div className="max-w-sm">
+                  <Field
+                    label="Remise de première commande (%)"
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={form[discountKey]}
+                    onChange={(value) => setForm((current) => ({ ...current, [discountKey]: value }))}
+                    hint="Sur les articles, hors livraison. Saisissez 0 pour désactiver l’offre."
+                    error={discountInvalid ? "Saisissez un pourcentage entier entre 0 et 100." : undefined}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleSave(discountKey, form[discountKey])}
+                    disabled={discountInvalid || savingAll || setConfig.isPending}
+                    className="mt-3 border border-[#e0e0e0] px-3 py-2 text-[0.75rem] hover:border-[#222222] disabled:opacity-50"
+                  >
+                    Enregistrer la remise
+                  </button>
+                  {saved === discountKey && <p role="status" className="mt-2 text-[0.75rem]">Remise enregistrée.</p>}
+                  {saved === `${discountKey}-error` && (
+                    <p role="alert" className="mt-2 text-[0.75rem] text-red-700">La remise n’a pas pu être enregistrée. Réessayez.</p>
+                  )}
+                </div>
+              </div>
             </div>
           </div>
 

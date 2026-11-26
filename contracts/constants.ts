@@ -40,6 +40,16 @@ export function freeShippingBanner(threshold: number = Shipping.freeThreshold): 
   return `Livraison offerte a partir de ${threshold}€ en ${Shipping.zone}`;
 }
 
+export const DEFAULT_FIRST_ORDER_DISCOUNT_PERCENT = 10;
+
+/** Les taux CRM sont saisis en pourcentage entier, de 0 à 100. */
+export function parseFirstOrderDiscountPercent(value: string): number | undefined {
+  const normalized = value.trim();
+  if (!/^\d{1,3}$/.test(normalized)) return undefined;
+  const percent = Number(normalized);
+  return percent <= 100 ? percent : undefined;
+}
+
 // ── Cles de configuration (table site_config, editables via le CRM) ──
 export const ConfigKeys = {
   siteName: "site_name",
@@ -52,6 +62,7 @@ export const ConfigKeys = {
 
   shippingThreshold: "shipping_threshold",
   shippingCost: "shipping_cost",
+  firstOrderDiscountPercent: "first_order_discount_percent",
 
   stripePublishableKey: "stripe_publishable_key",
   stripeSecretKey: "stripe_secret_key",

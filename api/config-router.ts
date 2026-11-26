@@ -3,8 +3,9 @@ import { eq, sql } from "drizzle-orm";
 import { createRouter, publicQuery, adminQuery } from "./middleware";
 import { getDb } from "./queries/connection";
 import { siteConfig } from "@db/schema";
-import { ConfigKeys, HomeImageDefaults, HomeTextDefaults, type HomeTexts } from "@contracts/constants";
+import { ConfigKeys, HomeImageDefaults, HomeTextDefaults, parseFirstOrderDiscountPercent, type HomeTexts } from "@contracts/constants";
 import { SeoDefaults } from "@contracts/seo";
+import { TRPCError } from "@trpc/server";
 import { getConfigValues } from "./lib/site-config";
 import { LEGAL_DOCUMENTS, LEGAL_DOCUMENT_TYPES } from "@contracts/legal";
 
@@ -91,13 +92,11 @@ export const configRouter = createRouter({
       value: z.string(),
     }))
     .mutation(async ({ input }) => {
-      const db = getDb();
-      const existing = await db.select().from(siteConfig).where(eq(siteConfig.key, input.key));
-      if (existing.length > 0) {
-        await db.update(siteConfig).set({ value: input.value }).where(eq(siteConfig.key, input.key));
-      } else {
-        await db.insert(siteConfig).values(input);
+      if (input.key === ConfigKeys.firstOrderDiscountPercent && parseFirstOrderDiscountPercent(input.value) === undefined) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "Saisissez un pourcentage entier entre 0 et 100." });
       }
+      const db = getDb();
+      await db.insert(siteConfig).values(input).onDuplicateKeyUpdate({ set: { value: input.value } });
       return { success: true };
     }),
 

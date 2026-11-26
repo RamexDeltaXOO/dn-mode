@@ -1,6 +1,6 @@
 import type { Context } from "hono";
 import type Stripe from "stripe";
-import { eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { ConfigKeys } from "@contracts/constants";
 import { payments } from "@db/schema";
 import { getDb } from "../queries/connection";
@@ -50,7 +50,8 @@ export function createStripeWebhookHandler() {
         await db.update(payments).set({ status: "succeeded" }).where(eq(payments.id, payment.id));
         await markOrderPaid(payment.orderId, c.req.raw);
       } else {
-        await db.update(payments).set({ status: "failed" }).where(eq(payments.id, payment.id));
+        await db.update(payments).set({ status: "failed" })
+          .where(and(eq(payments.id, payment.id), inArray(payments.status, ["pending", "failed"])));
       }
     } catch (err) {
       // 500 : Stripe renverra l'evenement plus tard. markOrderPaid ne compte

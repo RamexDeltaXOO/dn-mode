@@ -13,6 +13,10 @@ import { decrementStockForOrder } from "./lib/stock";
 import { orderItemsInput, shortText } from "./lib/order-input";
 import { isValidOrderConfirmToken, orderConfirmToken } from "./lib/order-token";
 import { clientIp, hitRateLimit } from "./lib/rate-limit";
+import { env } from "./lib/env";
+import { firstOrderDiscountCents, getFirstOrderDiscountPercent, resolveFirstOrderDiscount, withCheckoutLock } from "./lib/first-order-discount";
+
+const MIN_STRIPE_AMOUNT_CENTS = 50;
 
 // Get Stripe key from DB config or env
 async function getStripeKey(): Promise<string> {
@@ -98,17 +102,21 @@ export const stripeRouter = createRouter({
       return {
         publishableKey: pk?.value || "pk_test_dummy",
         hasSecretKey: secretKey !== "" && secretKey !== "sk_test_dummy",
+        firstOrderDiscountPercent: await getFirstOrderDiscountPercent(db),
       };
     } catch {
-      return { publishableKey: "pk_test_dummy", hasSecretKey: false };
+      return { publishableKey: "pk_test_dummy", hasSecretKey: false, firstOrderDiscountPercent: 0 };
     }
   }),
 
   createPaymentIntent: publicQuery
     .input(
       z.object({
-        amount: z.number().min(1),
-        email: z.string().email().max(320),
+        email: z.string().trim().email().max(255),
+        previousAttempt: z.object({
+          orderId: z.number().int().positive(),
+          confirmToken: z.string().max(200),
+        }).optional(),
         items: orderItemsInput,
         shipping: z.object({
           firstName: z.string().trim().min(1).max(100),
@@ -133,7 +141,7 @@ export const stripeRouter = createRouter({
       const db = getDb();
 
       // Calculate totals
-      let subtotal = 0;
+      let subtotalCents = 0;
       const orderItemsData: Array<{
         productId: number;
         productName: string;
@@ -153,14 +161,14 @@ export const stripeRouter = createRouter({
         // Produit supprime ou retire de la vente dans le CRM.
         if (!product || product.isActive === false) continue;
         const price = parseFloat(String(product.price));
-        const itemTotal = price * item.quantity;
-        subtotal += itemTotal;
+        const itemTotalCents = Math.round(price * 100) * item.quantity;
+        subtotalCents += itemTotalCents;
         orderItemsData.push({
           productId: item.productId,
           productName: product.name,
           quantity: item.quantity,
           unitPrice: String(product.price),
-          totalPrice: itemTotal.toFixed(2),
+          totalPrice: (itemTotalCents / 100).toFixed(2),
           color: item.color || null,
           size: item.size || null,
           weightGrams: product.weightGrams ?? null,
@@ -178,6 +186,7 @@ export const stripeRouter = createRouter({
         weightSettings.packagingGrams;
 
       // Livraison offerte au-dela du seuil configure (100€ par defaut).
+      const subtotal = subtotalCents / 100;
       const quote = await quoteShipping({
         subtotal,
         methodId: input.shippingMethodId ?? null,
@@ -204,42 +213,54 @@ export const stripeRouter = createRouter({
         });
       }
       const shippingCost = quote.cost;
-      const total = subtotal + shippingCost;
-      const totalCents = Math.round(total * 100);
-
-      // Un seul numero de commande : celui stocke est celui renvoye au client.
-      const orderNumber = generateOrderNumber();
-
-      const orderResult = await db.insert(orders).values({
-        orderNumber,
-        email: input.email,
-        firstName: input.shipping?.firstName || null,
-        lastName: input.shipping?.lastName || null,
-        address: input.shipping?.address || null,
-        city: input.shipping?.city || null,
-        postalCode: input.shipping?.postalCode || null,
-        country: input.shipping?.country || "France",
-        phone: input.shipping?.phone || null,
-        subtotal: subtotal.toFixed(2),
-        shippingCost: shippingCost.toFixed(2),
-        total: total.toFixed(2),
-        shippingMethodId: quote.methodId,
-        shippingCarrier: quote.carrier,
-        shippingMethodName: quote.methodName,
-        servicePointId: input.servicePoint?.id || null,
-        servicePointName: input.servicePoint?.name || null,
-        servicePointAddress: input.servicePoint?.address || null,
-      });
-
-      const orderId = Number((orderResult as unknown as Array<{ insertId: number }>)[0].insertId);
-
-      for (const item of orderItemsData) {
-        await db.insert(orderItems).values({ ...item, orderId });
-      }
-
-      // Create Stripe Payment Intent
+      const email = input.email.toLowerCase();
       const stripe = await getStripe();
-      if (stripe) {
+      return withCheckoutLock(email, async (checkoutDb) => {
+        const configuredPercent = await getFirstOrderDiscountPercent(checkoutDb);
+        const discountPercent = await resolveFirstOrderDiscount(checkoutDb, email, configuredPercent, stripe, input.previousAttempt);
+        const discountCents = firstOrderDiscountCents(subtotalCents, discountPercent);
+        const discount = discountCents / 100;
+        const totalCents = subtotalCents + Math.round(shippingCost * 100) - discountCents;
+        const total = totalCents / 100;
+        if (totalCents > 0 && totalCents < MIN_STRIPE_AMOUNT_CENTS) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Le total à payer doit être d’au moins 0,50 €. Modifiez votre panier ou le mode de livraison.",
+          });
+        }
+        if (totalCents > 0 && !stripe && env.isProduction) {
+          throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Le paiement en ligne est temporairement indisponible." });
+        }
+
+        const orderNumber = generateOrderNumber();
+        const orderId = await checkoutDb.transaction(async (tx) => {
+          const [result] = await tx.insert(orders).values({
+            orderNumber,
+            email,
+            ...input.shipping,
+            subtotal: subtotal.toFixed(2),
+            shippingCost: shippingCost.toFixed(2),
+            discount: discount.toFixed(2),
+            total: total.toFixed(2),
+            shippingMethodId: quote.methodId,
+            shippingCarrier: quote.carrier,
+            shippingMethodName: quote.methodName,
+            servicePointId: input.servicePoint?.id || null,
+            servicePointName: input.servicePoint?.name || null,
+            servicePointAddress: input.servicePoint?.address || null,
+          });
+          const id = Number(result.insertId);
+          await tx.insert(orderItems).values(orderItemsData.map((item) => ({ ...item, orderId: id })));
+          return id;
+        });
+        const receipt = {
+          orderId, orderNumber, subtotal, shippingCost, discount, discountPercent, total,
+          confirmToken: orderConfirmToken(orderId),
+        };
+
+        if (totalCents === 0) return { ...receipt, clientSecret: null };
+        if (!stripe) return { ...receipt, clientSecret: "pi_demo_secret" };
+
         try {
           const paymentIntent = await stripe.paymentIntents.create({
             amount: totalCents,
@@ -248,11 +269,13 @@ export const stripeRouter = createRouter({
             metadata: {
               orderId: String(orderId),
               orderNumber,
-              email: input.email,
+              email,
             },
-          });
+          }, { timeout: 10_000, maxNetworkRetries: 0 });
 
-          await db.insert(payments).values({
+          if (!paymentIntent.client_secret) throw new Error("PaymentIntent without a client secret");
+
+          await checkoutDb.insert(payments).values({
             orderId,
             stripePaymentIntentId: paymentIntent.id,
             amount: total.toFixed(2),
@@ -260,27 +283,16 @@ export const stripeRouter = createRouter({
             status: "pending",
           });
 
-          return {
-            // Toujours renseigne sur un PaymentIntent tout juste cree.
-            clientSecret: paymentIntent.client_secret as string,
-            orderId,
-            orderNumber,
-            total,
-            confirmToken: orderConfirmToken(orderId),
-          };
-        } catch {
-          // Stripe failed, fall through to demo mode
+          return { ...receipt, clientSecret: paymentIntent.client_secret };
+        } catch (error) {
+          // Le secret du PaymentIntent n'a jamais été remis au navigateur.
+          await checkoutDb.update(orders).set({ status: "cancelled" }).where(eq(orders.id, orderId));
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            cause: error,
+          });
         }
-      }
-
-      // Demo mode
-      return {
-        clientSecret: "pi_demo_secret",
-        orderId,
-        orderNumber,
-        total,
-        confirmToken: orderConfirmToken(orderId),
-      };
+      });
     }),
 
   confirmPayment: publicQuery
@@ -315,7 +327,11 @@ export const stripeRouter = createRouter({
       // aupres de Stripe que le paiement de CETTE commande a bien abouti avant
       // de la valider et de retirer le stock.
       const stripe = await getStripe();
-      if (stripe) {
+      if (Number(existing.total) === 0) {
+        if (!isValidOrderConfirmToken(orderId, input.confirmToken)) {
+          throw new TRPCError({ code: "FORBIDDEN", message: "Commande introuvable" });
+        }
+      } else if (stripe) {
         const [payment] = await db.select().from(payments).where(eq(payments.orderId, orderId));
         if (!payment?.stripePaymentIntentId || payment.stripePaymentIntentId !== input.paymentIntentId) {
           throw new TRPCError({ code: "BAD_REQUEST", message: "Paiement introuvable pour cette commande" });
@@ -328,13 +344,16 @@ export const stripeRouter = createRouter({
           .update(payments)
           .set({ status: "succeeded" })
           .where(eq(payments.stripePaymentIntentId, payment.stripePaymentIntentId));
-      } else if (!isValidOrderConfirmToken(orderId, input.confirmToken)) {
+      } else if (env.isProduction || !isValidOrderConfirmToken(orderId, input.confirmToken)) {
         // Mode demo : sans ce jeton, n'importe qui pouvait valider (et lire)
         // la commande d'un autre en essayant les numeros un par un.
         throw new TRPCError({ code: "FORBIDDEN", message: "Commande introuvable" });
       }
 
       const order = await markOrderPaid(orderId, ctx.req);
+      if (order?.status === "cancelled") {
+        throw new TRPCError({ code: "CONFLICT", message: "Cette commande a expiré ou a été annulée." });
+      }
       // Uniquement ce qu'affiche la page de confirmation : ni adresse, ni
       // email, ni telephone.
       return {
