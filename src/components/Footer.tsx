@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Link } from "react-router";
 import { Instagram } from "lucide-react";
+import { LEGAL_DOCUMENTS } from "@contracts/legal";
 import { trpc } from "@/providers/trpc";
 import { useSiteContent } from "@/hooks/useSiteContent";
 
@@ -13,6 +14,8 @@ const PAYMENT_METHODS = [
   "Shop Pay",
   "Visa",
 ];
+
+const LEGAL_LINK_CLASS = "transition-colors underline underline-offset-4 hover:text-[#222222] focus-visible:text-[#222222]";
 
 export default function Footer() {
   const [email, setEmail] = useState("");
@@ -96,12 +99,12 @@ export default function Footer() {
             </p>
           </div>
         </div>
-        <div className="border-t border-[#ececec] mt-10 pt-6 flex flex-wrap gap-x-6 gap-y-3 text-[0.75rem] text-[#666666]">
-          <Link to="/cgv" className="hover:text-[#222222] transition-colors">Conditions générales de vente</Link>
-          <Link to="/cgu" className="hover:text-[#222222] transition-colors">Conditions générales d'utilisation</Link>
-          <Link to="/mentions-legales" className="hover:text-[#222222] transition-colors">Mentions légales</Link>
-          <Link to="/retractation" className="hover:text-[#222222] transition-colors">Rétractation / Retour</Link>
-        </div>
+        <nav aria-label="Informations légales" className="border-t border-[#ececec] mt-10 pt-6 flex flex-wrap gap-x-6 gap-y-3 text-[0.75rem] text-[#666666]">
+          <Link to={LEGAL_DOCUMENTS.cgu.path} aria-label={`CGU — ${LEGAL_DOCUMENTS.cgu.title}`} className={LEGAL_LINK_CLASS}>CGU</Link>
+          <Link to={LEGAL_DOCUMENTS.cgv.path} aria-label={`CGV — ${LEGAL_DOCUMENTS.cgv.title}`} className={LEGAL_LINK_CLASS}>CGV</Link>
+          <Link to={LEGAL_DOCUMENTS["mentions-legales"].path} className={LEGAL_LINK_CLASS}>Mentions légales</Link>
+          <Link to="/retractation" className={LEGAL_LINK_CLASS}>Rétractation / Retour</Link>
+        </nav>
       </div>
     </footer>
   );
